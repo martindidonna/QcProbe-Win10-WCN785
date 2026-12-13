@@ -697,10 +697,8 @@ static VOID QcRddmPrepare(_In_ PDEVICE_CONTEXT Ctx)
 static VOID QcRddmCollect(_In_ PDEVICE_CONTEXT Ctx)
 {
     ULONG bhie = QcRead32(Ctx, MHI_BHIEOFF), t0 = QcNowMs(), stv = 0, i;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
-    HANDLE h;
+    HANDLE h = NULL;
     NTSTATUS st;
     if (Ctx->RddmSegs == 0) { QcLog("RDDM not armed"); return; }
     while (QcNowMs() - t0 < 8000) {
@@ -4458,8 +4456,6 @@ static VOID QcBhieLoadAmss(_In_ PDEVICE_CONTEXT Ctx)
 {
     ULONG bhieOff = QcRead32(Ctx, MHI_BHIEOFF);
     ULONG bhiOff = QcRead32(Ctx, MHI_BHIOFF);
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     FILE_STANDARD_INFORMATION fsi;
     HANDLE h;
