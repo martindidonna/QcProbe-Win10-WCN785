@@ -1,0 +1,21 @@
+<Project>
+  <!-- Use the NuGet SDK/WDK when it has been restored into .\packages (nuget restore packages.config -PackagesDirectory packages).
+       Without it, the build falls back to a locally installed WDK as before. -->
+  <PropertyGroup>
+    <QcKitVersion>10.0.28000.3231</QcKitVersion>
+    <QcPkgDir>$(MSBuildThisFileDirectory)packages\</QcPkgDir>
+  </PropertyGroup>
+  <!-- The NuGet kit only ships one platform version: point the build (and the WDK tool paths) at it. -->
+  <PropertyGroup Condition="Exists('$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)')">
+    <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion>
+    <WDKBinRoot>$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)\c\bin\10.0.28000.0</WDKBinRoot>
+    <InfToolPath>$(WDKBinRoot)\x64\</InfToolPath>
+    <DrvCatToolPath>$(WDKBinRoot)\x64\</DrvCatToolPath>
+  </PropertyGroup>
+  <Import Project="$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props')" />
+  <Import Project="$(QcPkgDir)Microsoft.Windows.SDK.CPP.x64.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.x64.props"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.SDK.CPP.x64.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.x64.props')" />
+  <Import Project="$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)\build\native\Microsoft.Windows.WDK.x64.props"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)\build\native\Microsoft.Windows.WDK.x64.props')" />
+</Project>

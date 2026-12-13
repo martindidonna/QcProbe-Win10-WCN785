@@ -1,0 +1,7 @@
+packages/
+x64/
+build/
+dist/
+*.pfx
+*.user
+.vs/

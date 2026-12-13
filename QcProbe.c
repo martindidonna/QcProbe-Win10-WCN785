@@ -2,9 +2,10 @@
  * QcProbe - Windows 10 WDI Wi-Fi miniport for the Qualcomm WCN785x / NCM865 (PCI\VEN_17CB&DEV_1107).
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  *
- * This file: hardware side - PCI/MHI bring-up, firmware download (C:\QcProbe\fw), QMI, WMI, HAL rings,
+ * This file: hardware side - PCI/MHI bring-up, firmware download (%SystemRoot%\System32\drivers\QcProbe\fw),
+ * QMI, WMI, HAL rings,
  * TX/RX data path, join (auth/assoc, HT/VHT/HE peer setup), block-ack, power/suspend.
- * QcWdi.cpp: the WDI (Windows Wi-Fi framework) side. Log: C:\QcProbe\probe.log.
+ * QcWdi.cpp: the WDI (Windows Wi-Fi framework) side. Log: %SystemRoot%\System32\drivers\QcProbe\log\probe.log.
  *
  * Hardware programming follows the Linux ath12k driver (drivers/net/wireless/ath/ath12k).
  * The file is named after its first phase (a read-only probe of the chip's version register).
@@ -323,6 +324,89 @@ typedef struct _QC_RENAME_INFO { BOOLEAN ReplaceIfExists; HANDLE RootDirectory; 
 #define QC_IDLE_MS 60000
 #endif
 
+/* ---------- file locations ----------
+ * Everything the driver reads or writes lives under %SystemRoot%\System32\drivers\QcProbe: firmware in fw\,
+ * log and crash dump in log\. Only SYSTEM, Administrators and TrustedInstaller can write there (inherited from
+ * System32\drivers).
+ *
+ * Up to v0.24.3 these files were in C:\QcProbe. Folders made in C:\ inherit "Authenticated Users: Modify", and
+ * Zw* calls from kernel mode skip access checks, so any local user could plant a junction or symbolic link there
+ * and turn the log, its rotation and the RDDM dump into kernel-mode file create/overwrite/rename anywhere on the
+ * disk, or swap the firmware/board files the driver parses. Now the leaf directory is opened without following
+ * reparse points and every file is opened relative to that handle with OBJ_DONT_REPARSE. */
+#ifndef OBJ_DONT_REPARSE
+#define OBJ_DONT_REPARSE 0x00001000L
+#endif
+#define QC_BASE_DIR  L"\\SystemRoot\\System32\\drivers\\QcProbe"
+#define QC_FW_SUB    L"fw"
+#define QC_LOG_SUB   L"log"
+
+static NTSTATUS QcOpenDir(_In_opt_ HANDLE Root, _In_ PCWSTR Name, _In_ BOOLEAN Create, _Out_ PHANDLE Dir)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    FILE_BASIC_INFORMATION bi;
+    NTSTATUS st;
+    *Dir = NULL;
+    RtlInitUnicodeString(&name, Name);
+    /* OBJ_DONT_REPARSE also refuses object-manager links such as \SystemRoot, so only for relative names */
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | (Root ? OBJ_DONT_REPARSE : 0), Root, NULL);
+    st = ZwCreateFile(Dir, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, NULL,
+                      FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      Create ? FILE_OPEN_IF : FILE_OPEN,
+                      FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT, NULL, 0);
+    if (!NT_SUCCESS(st)) { *Dir = NULL; return st; }
+    st = ZwQueryInformationFile(*Dir, &iosb, &bi, sizeof(bi), FileBasicInformation);
+    if (!NT_SUCCESS(st) || (bi.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {   /* a junction/link in place of the folder */
+        ZwClose(*Dir);
+        *Dir = NULL;
+        return NT_SUCCESS(st) ? STATUS_REPARSE_POINT_ENCOUNTERED : st;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* QC_BASE_DIR\Sub, both created when Create is TRUE */
+static NTSTATUS QcOpenDataDir(_In_ PCWSTR Sub, _In_ BOOLEAN Create, _Out_ PHANDLE Dir)
+{
+    HANDLE base;
+    NTSTATUS st;
+    *Dir = NULL;
+    st = QcOpenDir(NULL, QC_BASE_DIR, Create, &base);
+    if (!NT_SUCCESS(st)) return st;
+    st = QcOpenDir(base, Sub, Create, Dir);
+    ZwClose(base);
+    return st;
+}
+
+static NTSTATUS QcOpenInDir(_In_ HANDLE Dir, _In_ PCWSTR Name, _In_ ACCESS_MASK Access, _In_ ULONG Share,
+                            _In_ ULONG Disposition, _Out_ PHANDLE File)
+{
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS st;
+    RtlInitUnicodeString(&name, Name);
+    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, Dir, NULL);
+    st = ZwCreateFile(File, Access | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, Share, Disposition,
+                      FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(st)) *File = NULL;
+    return st;
+}
+
+/* open fw\<Name> for reading */
+static NTSTATUS QcOpenFw(_In_ PCWSTR Name, _Out_ PHANDLE File)
+{
+    HANDLE dir;
+    NTSTATUS st;
+    *File = NULL;
+    st = QcOpenDataDir(QC_FW_SUB, FALSE, &dir);
+    if (!NT_SUCCESS(st)) return st;
+    st = QcOpenInDir(dir, Name, GENERIC_READ, FILE_SHARE_READ, FILE_OPEN, File);
+    ZwClose(dir);
+    return st;
+}
+
 VOID QcLogX(_In_z_ _Printf_format_string_ PCSTR Format, ...)
 {
     CHAR line[480];
@@ -333,7 +417,7 @@ VOID QcLogX(_In_z_ _Printf_format_string_ PCSTR Format, ...)
     QcLog("%s", line);
 }
 
-/* ---------- logging to C:\QcProbe\probe.log ---------- */
+/* ---------- logging to %SystemRoot%\System32\drivers\QcProbe\log\probe.log ---------- */
 
 static VOID QcLog(_In_z_ _Printf_format_string_ PCSTR Format, ...)
 {
@@ -341,10 +425,8 @@ static VOID QcLog(_In_z_ _Printf_format_string_ PCSTR Format, ...)
     va_list args;
     NTSTATUS status;
     size_t len = 0;
-    UNICODE_STRING dirName, fileName;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
-    HANDLE h;
+    HANDLE h = NULL, dir = NULL;
 
     {
         LARGE_INTEGER st, lt;
@@ -374,18 +456,6 @@ static VOID QcLog(_In_z_ _Printf_format_string_ PCSTR Format, ...)
         return;
     }
 
-    /* Make sure the folder exists. */
-    RtlInitUnicodeString(&dirName, L"\\??\\C:\\QcProbe");
-    InitializeObjectAttributes(&oa, &dirName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    status = ZwCreateFile(&h, FILE_LIST_DIRECTORY | SYNCHRONIZE, &oa, &iosb, NULL,
-                          FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                          FILE_OPEN_IF, FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
-    if (NT_SUCCESS(status)) {
-        ZwClose(h);
-    }
-
-    RtlInitUnicodeString(&fileName, L"\\??\\C:\\QcProbe\\probe.log");
-    InitializeObjectAttributes(&oa, &fileName, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     /* serialize writers (worker thread, NDIS/WDI callbacks): concurrent opens used to drop lines */
     if (InterlockedCompareExchange(&g_QcLogInit, 1, 0) == 0) { KeInitializeMutex(&g_QcLogMutex, 0); InterlockedExchange(&g_QcLogInit, 2); }
     while (g_QcLogInit != 2) { LARGE_INTEGER d; d.QuadPart = -10000; KeDelayExecutionThread(KernelMode, FALSE, &d); }
@@ -397,17 +467,16 @@ static VOID QcLog(_In_z_ _Printf_format_string_ PCSTR Format, ...)
             return;
         }
     }
-    {
+    status = QcOpenDataDir(QC_LOG_SUB, TRUE, &dir);
+    if (NT_SUCCESS(status)) {
         int attempt;
         for (attempt = 0; attempt < 5; attempt++) {
-            status = ZwCreateFile(&h, FILE_APPEND_DATA | SYNCHRONIZE, &oa, &iosb, NULL,
-                                  FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF,
-                                  FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+            status = QcOpenInDir(dir, L"probe.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_IF, &h);
             if (status != STATUS_SHARING_VIOLATION) break;
             { LARGE_INTEGER d; d.QuadPart = -20000; KeDelayExecutionThread(KernelMode, FALSE, &d); }
         }
     }
-    if (NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status) && h != NULL) {
         LONG dropped = InterlockedExchange(&g_QcLogDropped, 0);
         if (dropped) {
             CHAR note[96];
@@ -424,15 +493,14 @@ static VOID QcLog(_In_z_ _Printf_format_string_ PCSTR Format, ...)
                 si.EndOfFile.QuadPart > QC_LOG_MAX) {
                 HANDLE hd;
                 ZwClose(h); h = NULL;
-                if (NT_SUCCESS(ZwCreateFile(&hd, DELETE | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
-                                            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0))) {
-                    static const WCHAR oldName[] = L"\\??\\C:\\QcProbe\\probe.old.log";
+                if (NT_SUCCESS(QcOpenInDir(dir, L"probe.log", DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           FILE_OPEN, &hd))) {
+                    static const WCHAR oldName[] = L"probe.old.log";       /* relative to the log folder handle */
                     UCHAR rb[sizeof(QC_RENAME_INFO) + sizeof(oldName)];
                     PQC_RENAME_INFO ri = (PQC_RENAME_INFO)rb;
                     RtlZeroMemory(rb, sizeof(rb));
                     ri->ReplaceIfExists = TRUE;
-                    ri->RootDirectory = NULL;
+                    ri->RootDirectory = dir;
                     ri->FileNameLength = sizeof(oldName) - sizeof(WCHAR);
                     RtlCopyMemory(ri->FileName, oldName, ri->FileNameLength);
                     ZwSetInformationFile(hd, &iosb, ri, sizeof(rb), FileRenameInformation);
@@ -440,8 +508,9 @@ static VOID QcLog(_In_z_ _Printf_format_string_ PCSTR Format, ...)
                 }
             }
         }
-        if (h) ZwClose(h);
     }
+    if (h) ZwClose(h);
+    if (dir) ZwClose(dir);
     KeReleaseMutex(&g_QcLogMutex, FALSE);
 }
 
@@ -552,12 +621,10 @@ static ULONG QcNowMs(VOID)
     return (ULONG)((now.QuadPart * 1000) / freq.QuadPart);
 }
 
-/* Read up to MaxBytes of C:\QcProbe\fw\<name> into Dest. Returns bytes read, 0 on failure. */
-static ULONG QcReadFirmware(_In_ PCWSTR Path, _Out_writes_bytes_(MaxBytes) PVOID Dest, _In_ ULONG MaxBytes,
+/* Read up to MaxBytes of fw\<Name> into Dest. Returns bytes read, 0 on failure. */
+static ULONG QcReadFirmware(_In_ PCWSTR Name, _Out_writes_bytes_(MaxBytes) PVOID Dest, _In_ ULONG MaxBytes,
                             _Out_ PULONGLONG FileSize)
 {
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     FILE_STANDARD_INFORMATION fsi;
     HANDLE h;
@@ -565,13 +632,9 @@ static ULONG QcReadFirmware(_In_ PCWSTR Path, _Out_writes_bytes_(MaxBytes) PVOID
     ULONG toRead;
 
     *FileSize = 0;
-    RtlInitUnicodeString(&name, Path);
-    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    status = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
-                          FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
-                          NULL, 0);
+    status = QcOpenFw(Name, &h);
     if (!NT_SUCCESS(status)) {
-        QcLog("Firmware open failed 0x%08X", status);
+        QcLog("Firmware open failed 0x%08X (%S)", status, Name);
         return 0;
     }
     status = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
@@ -634,10 +697,8 @@ static VOID QcRddmPrepare(_In_ PDEVICE_CONTEXT Ctx)
 static VOID QcRddmCollect(_In_ PDEVICE_CONTEXT Ctx)
 {
     ULONG bhie = QcRead32(Ctx, MHI_BHIEOFF), t0 = QcNowMs(), stv = 0, i;
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
-    HANDLE h;
+    HANDLE h = NULL;
     NTSTATUS st;
     if (Ctx->RddmSegs == 0) { QcLog("RDDM not armed"); return; }
     while (QcNowMs() - t0 < 8000) {
@@ -646,16 +707,20 @@ static VOID QcRddmCollect(_In_ PDEVICE_CONTEXT Ctx)
         QcSleepMs(20);
     }
     QcLog("RDDM RXVECSTATUS 0x%08X after %lu ms (2 = transfer complete)", stv, QcNowMs() - t0);
-    RtlInitUnicodeString(&name, L"\\??\\C:\\QcProbe\\rddm.bin");
-    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    st = ZwCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, 0, FILE_OVERWRITE_IF,
-                      FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    {
+        HANDLE dir;
+        st = QcOpenDataDir(QC_LOG_SUB, TRUE, &dir);
+        if (NT_SUCCESS(st)) {
+            st = QcOpenInDir(dir, L"rddm.bin", GENERIC_WRITE, 0, FILE_OVERWRITE_IF, &h);
+            ZwClose(dir);
+        }
+    }
     if (!NT_SUCCESS(st)) { QcLog("rddm.bin create failed 0x%08X", st); return; }
     for (i = 0; i < Ctx->RddmSegs; i++) {
         ZwWriteFile(h, NULL, NULL, NULL, &iosb, WdfCommonBufferGetAlignedVirtualAddress(Ctx->RddmSeg[i]), QC_SEG_LEN, NULL, NULL);
     }
     ZwClose(h);
-    QcLog("RDDM dump written to C:\\QcProbe\\rddm.bin (%lu bytes)", Ctx->RddmSegs * QC_SEG_LEN);
+    QcLog("RDDM dump written to %%SystemRoot%%\\System32\\drivers\\QcProbe\\log\\rddm.bin (%lu bytes)", Ctx->RddmSegs * QC_SEG_LEN);
 }
 
 /* ---------- ath12k_pci_sw_reset(ab, power_on=true), WCN7850 register values ---------- */
@@ -768,7 +833,7 @@ static BOOLEAN QcBhiLoadSbl(_In_ PDEVICE_CONTEXT Ctx)
     la = WdfCommonBufferGetAlignedLogicalAddress(Ctx->SblBuffer);
     RtlZeroMemory(va, QC_SBL_SIZE);
 
-    got = QcReadFirmware(L"\\??\\C:\\QcProbe\\fw\\amss.bin", va, QC_SBL_SIZE, &fileSize);
+    got = QcReadFirmware(L"amss.bin", va, QC_SBL_SIZE, &fileSize);
     QcLog("amss.bin size=%llu, loaded %lu bytes into DMA buffer at logical 0x%llX", fileSize, got,
           (ULONGLONG)la.QuadPart);
     if (got == 0 || ((PUCHAR)va)[0] != 0x7F || ((PUCHAR)va)[1] != 'E') {
@@ -1466,14 +1531,14 @@ static BOOLEAN QcBdFind(PUCHAR bd, ULONG bdLen, ULONG ieMatch, PCSTR name, PUCHA
     if (bdLen < magic || RtlCompareMemory(bd, "QCA-ATH12K-BOARD", 17) != 17) return FALSE;
     while (pos + 8 <= bdLen) {
         ULONG id = QcGet32(bd + pos), l = QcGet32(bd + pos + 4), sub = pos + 8, subEnd;
-        if (sub + l > bdLen) return FALSE;
+        if (l > bdLen - sub) return FALSE;                    /* sub <= bdLen here; no wrap-around for huge l */
         subEnd = sub + l;
         if (id == ieMatch) {
             BOOLEAN match = FALSE;
             while (sub + 8 <= subEnd) {
                 ULONG sid = QcGet32(bd + sub), sl = QcGet32(bd + sub + 4);
                 PUCHAR sd = bd + sub + 8;
-                if (sub + 8 + sl > subEnd) break;
+                if (sl > subEnd - sub - 8) break;                 /* sub + 8 <= subEnd here; no wrap-around */
                 if (sid == 0) {
                     if (sl == nlen && RtlCompareMemory(sd, name, nlen) == nlen) match = TRUE;
                 } else if (sid == 1 && match) {
@@ -1529,9 +1594,9 @@ static VOID QcQmiBringup(_In_ PDEVICE_CONTEXT Ctx)
 
     /* ath12k_qmi_phy_cap_send() (optional) */
     if (QcQmiTxn(Ctx, 0x0057, 0, 10000, "PHY_CAP", FALSE)) {
-        if ((v = QcQmiFindTlv(Ctx, 0x10, &l)) != NULL) { QcLog("  num_phy %u", v[0]); Ctx->NumPhy = v[0]; }
+        if ((v = QcQmiFindTlv(Ctx, 0x10, &l)) != NULL && l >= 1) { QcLog("  num_phy %u", v[0]); Ctx->NumPhy = v[0]; }
         if ((v = QcQmiFindTlv(Ctx, 0x11, &l)) != NULL && l >= 4) QcLog("  board_id %lu", QcGet32(v));
-        if ((v = QcQmiFindTlv(Ctx, 0x13, &l)) != NULL) { QcLog("  single_chip_mlo %u", v[0]); Ctx->SingleChipMlo = v[0]; }
+        if ((v = QcQmiFindTlv(Ctx, 0x13, &l)) != NULL && l >= 1) { QcLog("  single_chip_mlo %u", v[0]); Ctx->SingleChipMlo = v[0]; }
         if ((v = QcQmiFindTlv(Ctx, 0x17, &l)) != NULL) { QcLog("  dynamic_ddr %u", v[0]); Ctx->DynDdr = v[0]; }
     }
 
@@ -1618,7 +1683,7 @@ static VOID QcQmiBringup(_In_ PDEVICE_CONTEXT Ctx)
         QcCfgRead(Ctx, &subDev, 0x2E, 2);
     }
 
-    bd = QcLoadFile(L"\\??\\C:\\QcProbe\\fw\\board-2.bin", &bdLen);
+    bd = QcLoadFile(L"board-2.bin", &bdLen);
     if (bd == NULL) { QcLog("board-2.bin not loaded"); goto out; }
 
     /* ath12k_core_fetch_regdb(): board name, then "bus=pci" */
@@ -1661,7 +1726,7 @@ static VOID QcQmiBringup(_In_ PDEVICE_CONTEXT Ctx)
                        "BDF download")) goto out;
 
     /* ath12k_qmi_m3_load() + ath12k_qmi_wlanfw_m3_info_send() */
-    m3 = QcLoadFile(L"\\??\\C:\\QcProbe\\fw\\m3.bin", &m3Len);
+    m3 = QcLoadFile(L"m3.bin", &m3Len);
     if (m3 == NULL) { QcLog("m3.bin not loaded"); goto out; }
     if (Ctx->M3Buf == NULL || Ctx->M3Size < m3Len) {
         if (Ctx->M3Buf != NULL) { WdfObjectDelete(Ctx->M3Buf); Ctx->M3Buf = NULL; }
@@ -2579,7 +2644,7 @@ static VOID QcParseExtCaps(_In_ PDEVICE_CONTEXT Ctx, PUCHAR p, ULONG plen)
     ULONG off, best = 0xFFFFFFFF;
     for (off = 4; off + 4 + 24 <= plen; off += 4) {
         ULONG h = QcGet32(p + off);
-        if ((h >> 16) == 0x210 && (h & 0xFFFF) >= 0x40) {
+        if ((h >> 16) == 0x210 && (h & 0xFFFF) >= 88 && off + 4 + (h & 0xFFFF) <= plen) {   /* reads up to v + 88 (v + 208 below) */
             PUCHAR v = p + off + 4;
             ULONG hwMode = QcGet32(v), pdev = QcGet32(v + 4) & 0xFFFF, phy = QcGet32(v + 8), bands = QcGet32(v + 16);
             QcLog("  MAC_PHY_CAPS: hw_mode %lu pdev_id %lu phy_id %lu bands 0x%lX tx/rx chainmask 2G 0x%X/0x%X 5G 0x%X/0x%X",
@@ -2647,7 +2712,7 @@ static VOID QcWmiEventPhase3d(_In_ PDEVICE_CONTEXT Ctx, ULONG id, PUCHAR p, ULON
             if (t == 2 || t == 0x40) Ctx->ScanDone = TRUE;
             Ctx->ScanEvents++;
         } else if (id == 0x7001) {                              /* WMI_MGMT_RX_EVENTID */
-            if (tag == 0x2c) hdr = v;
+            if (tag == 0x2c && len >= 68) hdr = v;            /* fields read up to hdr + 68 */
             else if (tag == 0x11 && frame == NULL) { frame = v; frameLen = len; }
         } else if (id == 0x5001 && tag == 0x28 && len >= 16) { /* VDEV_START_RESP */
             Ctx->VdevStartStatus = QcGet32(v + 12);
@@ -2988,6 +3053,7 @@ static VOID QcJoinRx(_In_ PDEVICE_CONTEXT Ctx, PUCHAR f, ULONG flen)
     ULONG fc;
     if (flen < 24 || !Ctx->TgtFound) return;
     if (RtlCompareMemory(f + 4, Ctx->MacAddr, 6) != 6) return;   /* addr1 = us */
+    if (RtlCompareMemory(f + 10, Ctx->TgtBssid, 6) != 6) return; /* addr2 = our AP: ignore auth/assoc/BA/deauth from anyone else */
     fc = f[0];
     if (fc == 0xB0 && flen >= 30) {                               /* authentication */
         Ctx->AuthAlg = f[24] | (f[25] << 8); Ctx->AuthSeq = f[26] | (f[27] << 8); Ctx->AuthStatus = f[28] | (f[29] << 8);
@@ -4390,8 +4456,6 @@ static VOID QcBhieLoadAmss(_In_ PDEVICE_CONTEXT Ctx)
 {
     ULONG bhieOff = QcRead32(Ctx, MHI_BHIEOFF);
     ULONG bhiOff = QcRead32(Ctx, MHI_BHIOFF);
-    UNICODE_STRING name;
-    OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK iosb;
     FILE_STANDARD_INFORMATION fsi;
     HANDLE h;
@@ -4403,10 +4467,7 @@ static VOID QcBhieLoadAmss(_In_ PDEVICE_CONTEXT Ctx)
     ULONG lastEe = 0xFFFFFFFF, lastSt = 0xFFFFFFFF;
 
     QcLog("--- Phase 2c: BHIe AMSS download ---");
-    RtlInitUnicodeString(&name, L"\\??\\C:\\QcProbe\\fw\\amss.bin");
-    InitializeObjectAttributes(&oa, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    status = ZwCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
-                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE, NULL, 0);
+    status = QcOpenFw(L"amss.bin", &h);
     if (!NT_SUCCESS(status)) { QcLog("amss.bin open failed 0x%08X", status); return; }
     status = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
     fileSize = NT_SUCCESS(status) ? (ULONGLONG)fsi.EndOfFile.QuadPart : 0;
