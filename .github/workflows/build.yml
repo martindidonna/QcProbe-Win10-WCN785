@@ -57,6 +57,9 @@ jobs:
           "release=$release" >> $env:GITHUB_OUTPUT
           Write-Host "Driver version $v (release: $release)"
 
+      - name: Show kit paths
+        run: msbuild QcProbe.vcxproj -nologo /p:Configuration=${{ env.CONFIG }} /p:Platform=${{ env.PLATFORM }} -getProperty:WindowsTargetPlatformVersion -getProperty:WDKContentRoot -getProperty:WDKBinRoot -getProperty:WindowsSdkDir -getProperty:InfToolPath
+
       - name: Build QcProbe.sys
         run: >
           msbuild QcProbe.vcxproj -m -nologo

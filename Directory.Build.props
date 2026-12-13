@@ -8,6 +8,7 @@
   <!-- The NuGet kit only ships one platform version: point the build (and the WDK tool paths) at it. -->
   <PropertyGroup Condition="Exists('$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)')">
     <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion>
+    <WDKBinRoot>$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)\c\bin\10.0.28000.0</WDKBinRoot>
   </PropertyGroup>
   <Import Project="$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props"
           Condition="Exists('$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props')" />
