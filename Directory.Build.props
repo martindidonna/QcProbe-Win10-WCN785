@@ -1,0 +1,14 @@
+<Project>
+  <!-- Use the NuGet SDK/WDK when it has been restored into .\packages (nuget restore packages.config -PackagesDirectory packages).
+       Without it, the build falls back to a locally installed WDK as before. -->
+  <PropertyGroup>
+    <QcKitVersion>10.0.28000.3231</QcKitVersion>
+    <QcPkgDir>$(MSBuildThisFileDirectory)packages\</QcPkgDir>
+  </PropertyGroup>
+  <Import Project="$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.props')" />
+  <Import Project="$(QcPkgDir)Microsoft.Windows.SDK.CPP.x64.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.x64.props"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.SDK.CPP.x64.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.x64.props')" />
+  <Import Project="$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)\build\native\Microsoft.Windows.WDK.x64.props"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.WDK.x64.$(QcKitVersion)\build\native\Microsoft.Windows.WDK.x64.props')" />
+</Project>

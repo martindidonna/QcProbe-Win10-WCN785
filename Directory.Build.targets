@@ -1,0 +1,4 @@
+<Project>
+  <Import Project="$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.targets"
+          Condition="Exists('$(QcPkgDir)Microsoft.Windows.SDK.CPP.$(QcKitVersion)\build\native\Microsoft.Windows.SDK.cpp.targets')" />
+</Project>

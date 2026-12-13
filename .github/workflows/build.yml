@@ -1,0 +1,156 @@
+name: Build and release
+
+# Every push and pull request: build the driver from source with a pinned SDK/WDK (NuGet).
+# A tag v* (for example v0.25.0): also test-sign it, package it and publish a GitHub release with
+# SHA256SUMS and a build-provenance attestation, so a release can be checked against this source.
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    permissions:
+      contents: write        # create the release (tag builds only)
+      id-token: write        # build-provenance attestation
+      attestations: write
+    env:
+      CONFIG: Release
+      PLATFORM: x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3.0.0
+
+      - uses: NuGet/setup-nuget@fd55a6f3b34392fa83fde1454582407d8c714123 # v4.0
+
+      - name: Restore Windows SDK and WDK (NuGet)
+        run: nuget restore packages.config -PackagesDirectory packages -NonInteractive
+
+      - name: Work out the version
+        id: ver
+        shell: pwsh
+        run: |
+          $ref = '${{ github.ref }}'
+          if ($ref -match '^refs/tags/v(\d+)\.(\d+)\.(\d+)$') {
+            $v = "$($Matches[1]).$($Matches[2]).$($Matches[3]).${{ github.run_number }}"
+            $release = 'true'
+          } else {
+            $v = "0.0.0.${{ github.run_number }}"
+            $release = 'false'
+          }
+          "version=$v"     >> $env:GITHUB_OUTPUT
+          "release=$release" >> $env:GITHUB_OUTPUT
+          Write-Host "Driver version $v (release: $release)"
+
+      - name: Build QcProbe.sys
+        run: >
+          msbuild QcProbe.vcxproj -m -nologo
+          /p:Configuration=${{ env.CONFIG }} /p:Platform=${{ env.PLATFORM }}
+          /p:SignMode=Off /p:EnableInfVerif=false /p:ApiValidator_Enable=false
+          /p:OutDir=${{ github.workspace }}\build\
+
+      - name: Package (stamp INF, catalog, test-sign)
+        shell: pwsh
+        env:
+          TESTSIGN_PFX_B64: ${{ secrets.QCPROBE_TESTSIGN_PFX }}
+          TESTSIGN_PFX_PASSWORD: ${{ secrets.QCPROBE_TESTSIGN_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kit = Join-Path $PWD 'packages'
+          $stampinf = (Get-ChildItem $kit -Recurse -Filter stampinf.exe | Where-Object FullName -match '\\x64\\' | Select-Object -First 1).FullName
+          $inf2cat  = (Get-ChildItem $kit -Recurse -Filter Inf2Cat.exe  | Select-Object -First 1).FullName
+          $signtool = (Get-ChildItem $kit -Recurse -Filter signtool.exe | Where-Object FullName -match '\\x64\\' | Select-Object -First 1).FullName
+          if (-not $stampinf -or -not $inf2cat -or -not $signtool) { throw "WDK tools not found under $kit" }
+
+          $pkg = Join-Path $PWD 'dist\QcProbe'
+          New-Item -ItemType Directory -Force $pkg | Out-Null
+          Copy-Item build\QcProbe.sys, QcProbe.inf $pkg
+          & $stampinf -f "$pkg\QcProbe.inf" -d '*' -a amd64 -v '${{ steps.ver.outputs.version }}'
+          if ($LASTEXITCODE) { throw "stampinf failed" }
+
+          # Test-signing certificate: a stable one from repository secrets when set (recommended, so every
+          # release carries the same publisher), otherwise a throw-away certificate made for this run only.
+          $pfx = Join-Path $env:RUNNER_TEMP 'testsign.pfx'
+          if ($env:TESTSIGN_PFX_B64) {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:TESTSIGN_PFX_B64))
+            $pass = $env:TESTSIGN_PFX_PASSWORD
+          } else {
+            Write-Host "::warning::QCPROBE_TESTSIGN_PFX secret not set - signing with a one-off certificate"
+            $pass = [Guid]::NewGuid().ToString()
+            $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=QcProbe CI Test Signing' `
+                      -CertStoreLocation Cert:\CurrentUser\My -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(3)
+            Export-PfxCertificate -Cert $cert -FilePath $pfx -Password (ConvertTo-SecureString $pass -AsPlainText -Force) | Out-Null
+          }
+          $pfxObj = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $pass)
+          [IO.File]::WriteAllBytes((Join-Path $PWD 'dist\QcProbe-TestSigning.cer'), $pfxObj.Export('Cert'))
+          "Test-signing certificate: $($pfxObj.Subject)  SHA-1 thumbprint $($pfxObj.Thumbprint)" | Tee-Object -FilePath dist\SIGNING.txt
+
+          & $signtool sign /fd sha256 /f $pfx /p $pass "$pkg\QcProbe.sys"
+          if ($LASTEXITCODE) { throw "signtool (sys) failed" }
+          & $inf2cat /driver:$pkg /os:10_VB_X64 /uselocaltime
+          if ($LASTEXITCODE) { throw "Inf2Cat failed" }
+          & $signtool sign /fd sha256 /f $pfx /p $pass "$pkg\QcProbe.cat"
+          if ($LASTEXITCODE) { throw "signtool (cat) failed" }
+          Remove-Item $pfx -Force
+
+          Copy-Item Get-Firmware.ps1, Install.ps1, README.md, LICENSE, SECURITY.md dist\
+          Push-Location dist
+          Get-ChildItem -Recurse -File | Where-Object Name -ne 'SHA256SUMS' | ForEach-Object {
+            $rel = (Resolve-Path -Relative $_.FullName).TrimStart('.', '\').Replace('\', '/')
+            "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $rel
+          } | Set-Content -Encoding ascii SHA256SUMS
+          Pop-Location
+          Compress-Archive -Path dist\* -DestinationPath "QcProbe-${{ steps.ver.outputs.version }}-x64.zip"
+          Get-Content dist\SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: QcProbe-${{ steps.ver.outputs.version }}-x64
+          path: |
+            QcProbe-*-x64.zip
+            build/QcProbe.pdb
+          if-no-files-found: error
+
+      - name: Attest build provenance
+        if: steps.ver.outputs.release == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            QcProbe-*-x64.zip
+            dist/QcProbe/QcProbe.sys
+            dist/QcProbe/QcProbe.cat
+
+      - name: Publish release
+        if: steps.ver.outputs.release == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $zip = (Get-ChildItem QcProbe-*-x64.zip).FullName
+          $notes = @"
+          Test-signed build of $env:GITHUB_REF_NAME, made by GitHub Actions from commit $env:GITHUB_SHA.
+
+          $(Get-Content dist\SIGNING.txt)
+
+          Check what you downloaded before installing:
+          - ``gh attestation verify $(Split-Path $zip -Leaf) --repo $env:GITHUB_REPOSITORY``
+          - compare file hashes with SHA256SUMS
+
+          This driver is test-signed: Windows must run with test signing on and Secure Boot off. Read README.md and SECURITY.md first.
+          "@
+          gh release create $env:GITHUB_REF_NAME $zip dist\SHA256SUMS --title "QcProbe $env:GITHUB_REF_NAME" --notes $notes --prerelease
