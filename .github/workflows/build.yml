@@ -64,7 +64,7 @@ jobs:
         run: >
           msbuild QcProbe.vcxproj -m -nologo
           /p:Configuration=${{ env.CONFIG }} /p:Platform=${{ env.PLATFORM }}
-          /p:SignMode=Off /p:EnableInfVerif=false /p:SkipPackageVerification=true /p:ApiValidator_Enable=false
+          /p:SignMode=Off /p:EnableInfVerif=false /p:SkipPackageVerification=true /p:EnableInf2cat=false /p:ApiValidator_Enable=false
           /p:OutDir=${{ github.workspace }}\build\
 
       - name: Package (stamp INF, catalog, test-sign)
