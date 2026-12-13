@@ -136,7 +136,7 @@ jobs:
           subject-path: |
             QcProbe-*-x64.zip
             dist/QcProbe/QcProbe.sys
-            dist/QcProbe/QcProbe.cat
+            dist/QcProbe/*.cat
 
       - name: Publish release
         if: steps.ver.outputs.release == 'true'
